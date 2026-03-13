@@ -34,7 +34,13 @@ dev = [
   "basedpyright",
   # env
   "dotenv",
+  # tests
+  "pytest",
+  "pytest-asyncio",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
 
 [project.scripts]
 finance-agent = "finance_agent.run_agent:main_sync"

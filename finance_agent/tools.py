@@ -10,6 +10,7 @@ from model_library.agent import Tool, ToolOutput
 from model_library.base import LLM
 from tavily import AsyncTavilyClient
 
+from .cache import EDGARCache
 from .exceptions import retry_http_errors
 from .key_rotator import KeyRotator, get_rotator
 
@@ -180,6 +181,7 @@ class EDGARSearch(Tool):
         self,
         sec_api_key: str | None = None,
         key_rotator: KeyRotator | None = None,
+        cache: EDGARCache | None = None,
     ):
         if key_rotator is not None:
             self._key_rotator = key_rotator
@@ -188,8 +190,22 @@ class EDGARSearch(Tool):
         else:
             self._key_rotator = get_rotator("SEC_EDGAR_API_KEY")
         self.sec_api_url: str = "https://api.sec-api.io/full-text-search"
+        self._cache = cache if cache is not None else EDGARCache()
 
     @retry_http_errors(429, 503)
+    async def _fetch(self, payload: dict[str, Any]) -> list:
+        """Raw HTTP fetch against the SEC API. Returns the full filings list (no slicing)."""
+        async with self._key_rotator.acquire() as key:
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": key,
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(self.sec_api_url, json=payload, headers=headers) as response:
+                    response.raise_for_status()
+                    result = await response.json()
+        return result.get("filings", [])
+
     async def _execute_search(
         self,
         search_query: str,
@@ -229,31 +245,24 @@ class EDGARSearch(Tool):
             "startDate": start_date,
             "endDate": end_date,
         }
-
         if page:
             payload["page"] = page
-
         if form_types:
             payload["formTypes"] = form_types
-
         if ciks:
             payload["ciks"] = ciks
 
-        async with self._key_rotator.acquire() as key:
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": key,
-            }
+        cache_params = {
+            "query": search_query,
+            "startDate": start_date,
+            "endDate": end_date,
+            "page": page,
+            "formTypes": form_types,
+            "ciks": ciks,
+        }
 
-            async with aiohttp.ClientSession() as session:
-                async with session.post(self.sec_api_url, json=payload, headers=headers) as response:
-                    response.raise_for_status()
-                    result = await response.json()
-
-        results = result.get("filings", [])
-        results = results[: int(top_n_results)]
-
-        return results
+        results = await self._cache.get_or_fetch(cache_params, lambda: self._fetch(payload))
+        return results[: int(top_n_results)]
 
     async def execute(self, args: dict[str, Any], state: dict[str, Any], logger: logging.Logger) -> ToolOutput:
         try:

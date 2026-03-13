@@ -10,6 +10,7 @@ from model_library.base import LLMConfig
 from model_library.base.input import TextInput
 from tqdm.asyncio import tqdm
 
+from .cache import EDGARCache
 from .get_agent import Parameters, get_agent
 from .prompt import INSTRUCTIONS_PROMPT
 from .tools import VALID_TOOLS
@@ -23,9 +24,12 @@ async def run_tests_parallel(
     """Run multiple questions in parallel using the agent"""
     semaphore = asyncio.Semaphore(max_concurrent)
 
+    cache_dir = parameters.cache_dir if parameters.cache_dir else None
+    shared_cache = EDGARCache(cache_dir=cache_dir)
+
     async def process_question(question: str, question_index: int):
         async with semaphore:
-            agent = get_agent(parameters)
+            agent = get_agent(parameters, cache=shared_cache)
             prompt = INSTRUCTIONS_PROMPT.format(question=question)
             result = await agent.run([TextInput(text=prompt)], question_id=f"q{question_index:03d}")
             return result
@@ -110,6 +114,12 @@ async def main():
         default=1,
         help="Number of parallel requests to make to the model",
     )
+    parser.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="Directory for persistent EDGAR search cache. When omitted, an in-memory cache is used.",
+    )
     args = parser.parse_args()
 
     ENV_FILE = Path(".env")
@@ -131,6 +141,7 @@ async def main():
             max_tokens=args.max_tokens,
             temperature=args.temperature,
         ),
+        cache_dir=Path(args.cache_dir) if args.cache_dir else None,
     )
 
     await run_tests_parallel(

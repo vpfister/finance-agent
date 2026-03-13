@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from model_library.agent import Agent, AgentConfig, AgentHooks, TurnLimit, default_before_query, truncate_oldest
 from model_library.base import LLM, LLMConfig
 from model_library.base.input import InputItem
@@ -5,6 +7,7 @@ from model_library.exceptions import MaxContextWindowExceededError
 from model_library.registry_utils import get_registry_model
 from pydantic import BaseModel
 
+from .cache import EDGARCache
 from .tools import (
     VALID_TOOLS,
     EDGARSearch,
@@ -21,13 +24,19 @@ class Parameters(BaseModel):
     max_turns: int = 50
     tools: list[str] = VALID_TOOLS
     llm_config: LLMConfig
+    cache_dir: Path | None = None
 
 
 def get_agent(
     parameters: Parameters,
     llm: LLM | None = None,
+    cache: EDGARCache | None = None,
 ) -> Agent:
-    """Helper method to instantiate an agent with the given parameters"""
+    """Helper method to instantiate an agent with the given parameters.
+
+    cache: optional process-scoped EDGARCache to share across agents in a parallel run.
+           When None, EDGARSearch creates its own in-memory cache (no cross-agent sharing).
+    """
     if llm is None:
         llm = get_registry_model(parameters.model_name, parameters.llm_config)
 
@@ -45,6 +54,8 @@ def get_agent(
         tool_cls = available_tools[tool_name]
         if tool_name == "retrieve_information":
             selected_tools.append(tool_cls(llm=llm))  # type: ignore[call-arg]
+        elif tool_name == "edgar_search":
+            selected_tools.append(tool_cls(cache=cache))  # type: ignore[call-arg]
         else:
             selected_tools.append(tool_cls())  # type: ignore[call-arg]
 
