@@ -25,9 +25,9 @@ Derived from the **post-normalization** request parameters (i.e. after date clam
 - `formTypes` (sorted)
 - `ciks` (sorted)
 
-Key = SHA-256 of canonical JSON (dict with sorted keys). Files stored at `<cache_dir>/<MAX_END_DATE>/<2-char prefix>/<full-hash>.json`.
+Key = SHA-256 of canonical JSON (dict with sorted keys). Files stored at `<cache_dir>/<2-char prefix>/<full-hash>.json`.
 
-Subdirectory by `MAX_END_DATE` makes it trivial to wipe stale entries when the date advances.
+Note: the design considered a `<MAX_END_DATE>` subdirectory for easy invalidation when the benchmark date advances, but this was not implemented — old keys simply become unreachable as the clamped `endDate` in the key changes.
 
 ## Invalidation
 
@@ -41,7 +41,14 @@ None needed. All queries are clamped to `MAX_END_DATE`, so results are permanent
 - `_cache_dir: Path | None` — `None` skips all disk I/O
 
 **Lookup order**: memory → in-flight (await) → disk (if configured) → network.
-On a miss: create a Future in `_in_flight`, fetch, populate both layers, resolve the Future.
+
+**On a miss**: create a Future in `_in_flight`, `await fetch_fn()`, populate memory, resolve the Future, then attempt the disk write as a best-effort side-effect. The Future is resolved before the disk write so that concurrent waiters receive the result regardless of disk outcome.
+
+**Disk reads** are wrapped in a try/except; any error (missing file, corrupt JSON) is logged as a warning and treated as a cache miss, falling through to a fresh network fetch.
+
+**Disk writes** use an atomic rename: write to `<hash>.tmp`, then `os.replace` to `<hash>.json`. Errors are logged as warnings and do not propagate to the caller.
+
+**Exception handling**: `except BaseException` (not `Exception`) ensures `asyncio.CancelledError` is caught and the Future is resolved with the exception before propagating. A `finally` guard (`if not future.done(): future.cancel()`) covers any remaining edge case where the Future could be left pending.
 
 **`EDGARSearch` always receives an `EDGARCache` instance** — no `None` guard needed at call sites.
 
@@ -52,3 +59,19 @@ On a miss: create a Future in `_in_flight`, fetch, populate both layers, resolve
 ## Disk format
 
 One JSON file per cache entry (the raw `list[dict]` result). Human-readable; easy to inspect or selectively delete.
+
+---
+
+## Accepted trade-offs
+
+### Exception cascading across parallel questions
+
+When `fetch_fn()` raises after all retries, `future.set_exception(exc)` propagates that exception to every coroutine awaiting the future. A single flaky network request can therefore cause multiple parallel questions to fail with the same error, even though a fresh individual retry might have succeeded.
+
+Accepted. Re-queuing waiting coroutines for individual retries would add significant complexity. For benchmark use, all affected questions can simply be re-run.
+
+### Blocking disk I/O on the event loop
+
+`path.read_text()`, `path.write_text()`, and `path.mkdir()` are synchronous calls executed on the asyncio event loop thread. Under high parallelism with a slow disk, these block all other coroutines for their duration.
+
+Accepted for now. EDGAR result payloads are small JSON objects and disk access is infrequent relative to network calls. If this becomes measurable, the fix is `asyncio.to_thread(...)` or the `aiofiles` library.
